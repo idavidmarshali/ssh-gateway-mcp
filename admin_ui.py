@@ -48,6 +48,9 @@ details.editor{background:#fff;border:1px solid var(--line);padding:12px 16px;bo
 """
 
 
+FAVICON = Path(__file__).with_name("assets") / "favicon.png"
+
+
 def icon(name):
     return f'<svg viewBox="0 0 24 24" aria-hidden="true">{ICON[name]}</svg>'
 
@@ -68,7 +71,8 @@ def page(title, content, *, active=None, csrf=None):
         content = f'<main>{content}</main>'
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{escape(title)} · SSH Gateway</title><style>{CSS}</style></head><body>{content}</body></html>')
+            f'<title>{escape(title)} · SSH Gateway</title>'
+            f'<link rel="icon" type="image/png" href="/favicon.png"><style>{CSS}</style></head><body>{content}</body></html>')
 
 
 def hidden(name, value):
@@ -367,17 +371,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         return
 
-    def reply(self, status, content='', *, location=None, cookies=()):
-        body = content.encode()
+    def reply(self, status, content='', *, location=None, cookies=(), content_type='text/html; charset=utf-8'):
+        body = content.encode() if isinstance(content, str) else content
         self.send_response(status)
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         # A same-origin form must retain its Origin for the POST check.
         self.send_header('Referrer-Policy', 'same-origin')
-        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
         if location:
             self.send_header('Location', location)
         for name, value, age in cookies:
@@ -441,6 +445,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             address = self.trusted_client()
             url = urlsplit(self.path)
+            if url.path == '/favicon.png':
+                self.reply(200, FAVICON.read_bytes(), content_type='image/png')
+                return
             if url.path not in ('/', '/login', *('/' + item for item in PAGES)):
                 self.problem(404, 'Page not found')
                 return

@@ -1,3 +1,6 @@
 *
 !Dockerfile
 !*.py
+!assets/
+assets/*
+!assets/favicon.png

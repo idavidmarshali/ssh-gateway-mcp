@@ -52,7 +52,7 @@ class AdminTest(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def request(self, method, route, **kwargs):
+    def request(self, method, route, *, raw=False, **kwargs):
         headers = {'Host': self.server.authority, 'X-Forwarded-For': '203.0.113.42',
                    'X-Forwarded-Proto': 'https'}
         headers.update(kwargs.pop('headers', {}))
@@ -60,7 +60,8 @@ class AdminTest(unittest.TestCase):
         try:
             conn.request(method, route, headers=headers, **kwargs)
             with conn.getresponse() as result:
-                return result.status, result.getheaders(), result.read().decode()
+                body = result.read()
+                return result.status, result.getheaders(), body if raw else body.decode()
         finally:
             conn.close()
 
@@ -79,6 +80,24 @@ class AdminTest(unittest.TestCase):
     def sign_in(self):
         cookie, csrf = self.cookies_and_csrf(self.request('GET', '/login'), LOGIN)
         return self.post('/login', cookie, {'csrf': csrf, 'username': 'administrator', 'password': 'correct password'})
+
+    def test_favicon_is_available_before_login_and_used_after_login(self):
+        _, headers, login = self.request('GET', '/login')
+        icon_link = '<link rel="icon" type="image/png" href="/favicon.png">'
+        self.assertIn(icon_link, login)
+        self.assertIn("img-src 'self'", dict(headers)['Content-Security-Policy'])
+        status, headers, icon = self.request('GET', '/favicon.png', raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(dict(headers)['Content-Type'], 'image/png')
+        self.assertTrue(icon.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertEqual(self.request('GET', '/favicon.png', headers={'Host': 'other.example.test'})[0], 403)
+
+        _, headers, _ = self.sign_in()
+        session = next(value.split(';', 1)[0] for key, value in headers
+                       if key.lower() == 'set-cookie' and value.startswith(SESSION + '='))
+        status, _, dashboard_html = self.request('GET', '/ips', headers={'Cookie': session})
+        self.assertEqual(status, 200)
+        self.assertIn(icon_link, dashboard_html)
 
     def test_origin_host_and_forwarded_ip(self):
         status, response_headers, _ = self.request('GET', '/login')
