@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="220" viewBox="0 0 880 220" role="img" aria-labelledby="title">
+  <title id="title">The admin panel updates shared access policy</title>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5 0 10z" fill="#2459ba"/></marker></defs>
+  <rect x="1" y="1" width="878" height="218" rx="17" fill="#f6f8fc" stroke="#d5deeb"/>
+  <g font-family="system-ui,sans-serif" fill="#142844">
+    <text x="30" y="43" font-size="20" font-weight="700">Manage access from one place</text>
+    <g fill="white" stroke="#d5deeb"><rect x="30" y="78" width="195" height="90" rx="9"/><rect x="325" y="78" width="206" height="90" rx="9"/><rect x="663" y="70" width="185" height="43" rx="9"/><rect x="663" y="138" width="185" height="43" rx="9"/></g>
+    <g text-anchor="middle" font-size="15" font-weight="650"><text x="127" y="115">Web panel</text><text x="428" y="115">Gateway policy</text><text x="755" y="98">SSH enforcement</text><text x="755" y="166">MCP inventory</text></g>
+    <g text-anchor="middle" font-size="12" fill="#536580"><text x="127" y="138">Servers, public keys, source IPs</text><text x="428" y="138">Active entries and expiry history</text></g>
+    <g fill="none" stroke="#2459ba" stroke-width="2" marker-end="url(#a)"><path d="M230 123H316"/><path d="M536 111H591V92H655"/><path d="M536 135H591V159H655"/></g>
+  </g>
+</svg>

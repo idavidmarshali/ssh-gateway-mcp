@@ -1,0 +1,80 @@
+name: ssh-gateway
+
+services:
+  gateway:
+    build: .
+    image: ssh-gateway:admin
+    platform: linux/amd64
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: unless-stopped
+    entrypoint: [python3, /app/managed_gateway.py]
+    environment:
+      GATEWAY_BIND_IP: ${GATEWAY_BIND_IP:?Set the gateway host LAN IPv4}
+    ports:
+      - host_ip: ${GATEWAY_BIND_IP:?Set the gateway host LAN IPv4}
+        published: "${SSH_PORT:-2222}"
+        target: 2222
+        protocol: tcp
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETPCAP, SETUID, SETGID, SYS_CHROOT, DAC_OVERRIDE, KILL, CHOWN]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv4.ip_forward: '0'
+    tmpfs:
+      - /run:mode=0755
+      - /tmp:mode=1777
+    volumes:
+      - state:/state
+      - control:/control
+      - ./config:/config:ro
+
+  mcp:
+    image: ssh-gateway:admin
+    platform: linux/amd64
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: unless-stopped
+    network_mode: host
+    user: '20001:20001'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [python3, /app/mcp_proxy_worker.py]
+    environment:
+      GATEWAY_BIND_IP: ${GATEWAY_BIND_IP:?Set the gateway host LAN IPv4}
+      GATEWAY_PUBLIC_IP: ${GATEWAY_PUBLIC_IP:?Set the public SSH jump IPv4}
+      SSH_PORT: ${SSH_PORT:-2222}
+      MCP_PORT: '18443'
+      MCP_PROXY_HOST: ${MCP_PROXY_HOST:-${ADMIN_HOST:?Set the admin hostname}}
+    volumes:
+      - control:/control:ro
+      - ./config:/config:ro
+      - ./mcp/tls/ca.crt:/tls/ca.crt:ro
+      - ./mcp/tls/server.crt:/tls/server.crt:ro
+      - ./mcp/tls/server.key:/tls/server.key:ro
+
+  admin:
+    image: ssh-gateway:admin
+    platform: linux/amd64
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: unless-stopped
+    network_mode: host
+    user: '20003:20003'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [python3, /app/admin_ui.py, serve]
+    environment:
+      ADMIN_HOST: ${ADMIN_HOST:?Set the DNS name of the admin virtual host}
+      ADMIN_PORT: '18444'
+      ADMIN_CREDENTIALS: /admin/credentials.json
+    volumes:
+      - control:/control:ro
+      - ./admin/credentials.json:/admin/credentials.json:ro
+
+volumes:
+  state:
+  control:

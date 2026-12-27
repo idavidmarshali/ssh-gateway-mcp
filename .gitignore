@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.py[cod]
+*.tar
+*.tar.gz
+*.zip
+*.pem
+*.crt
+*.key
+*.sqlite*
+admin/
+mcp/
+proxy/client/
+config/*
+!config/config.example.yaml
+!config/inventory-grants.example.json
