@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 
-from runtime import port, public_key, source_cidr, target_address
+from runtime import mcp_sources, port, public_key, source_cidr, target_address
 
 
 INACTIVITY_SECONDS = 7 * 24 * 60 * 60
@@ -294,6 +294,21 @@ class PolicyStore:
             rows = db.execute("SELECT id,name,created_at,expires_at,revoked_at FROM mcp_tokens "
                               "ORDER BY created_at DESC, id").fetchall()
             return [self._token_metadata(row, now) for row in rows]
+
+    def authorize_inventory(self, source, digest, *, ready):
+        if not isinstance(digest, str) or not TOKEN_DIGEST.fullmatch(digest):
+            raise ValueError("Invalid MCP token digest")
+        with self._connection() as db:
+            if not ready() or not self._tokens_seeded(db):
+                raise ValueError("The gateway policy is unavailable")
+            sources, _, targets = effective_policy(self._read(db))
+            if not any(source in network for network in mcp_sources(sources, allow_public=True)):
+                raise PermissionError("Source address is not allowed")
+            active = db.execute(
+                "SELECT 1 FROM mcp_tokens WHERE sha256 = ? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at > ?)", (digest, int(self.clock())),
+            ).fetchone()
+            return targets if active else None
 
     def token_digests(self):
         with self._connection() as db:

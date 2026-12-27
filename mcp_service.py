@@ -89,7 +89,7 @@ def load_grants(path, targets, *, all_targets=False):
 
 
 def app_for(policy, grants_path, published_port, *, proxy_authority=None, inventory_reader=None,
-            external_authority=None, managed_tokens=None):
+            external_authority=None, managed_tokens=None, authorize=None):
     gateway = policy["gateway"]
     host = str(IPv4Address(gateway["host"]))
     configured_hosts = policy["mcp_hosts"]
@@ -144,48 +144,66 @@ def app_for(policy, grants_path, published_port, *, proxy_authority=None, invent
         if scope["type"] != "http":
             await protocol(scope, receive, send)
             return
+        async def send_uncached(message):
+            if message["type"] == "http.response.start":
+                headers = [(key, value) for key, value in message["headers"] if key.lower() != b"cache-control"]
+                message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
+            await send(message)
+
         if scope["path"] != "/mcp":
-            await Response(status_code=404)(scope, receive, send)
+            await Response(status_code=404)(scope, receive, send_uncached)
             return
         headers = scope["headers"]
         hosts = [value for name, value in headers if name == b"host"]
         if len(hosts) != 1 or hosts[0] not in expected_hosts or any(name == b"origin" for name, _ in headers):
-            await Response(status_code=403)(scope, receive, send)
-            return
-        try:
-            targets = endpoints(inventory_reader(scope)["targets"]) if inventory_reader else static_targets
-        except PermissionError:
-            await Response(status_code=403)(scope, receive, send)
-            return
-        except (ValueError, KeyError, TypeError, OSError):
-            await Response(status_code=503)(scope, receive, send)
+            await Response(status_code=403)(scope, receive, send_uncached)
             return
         auth = [value for name, value in headers if name == b"authorization"]
         match = AUTHORIZATION.fullmatch(auth[0]) if len(auth) == 1 else None
         if not match:
-            await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+            await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send_uncached)
             return
         digest = sha256(match[1]).hexdigest()
-        try:
-            if managed_tokens is None:
-                grants = load_grants(grants_path, targets, all_targets=inventory_reader is not None)
-            else:
-                now = time.time()
-                grants = {row['sha256']: frozenset(targets) for row in read_json(managed_tokens)
-                          if row['expires_at'] is None or row['expires_at'] > now}
-        except (ValueError, KeyError, TypeError, OSError):
-            await Response(status_code=503)(scope, receive, send)
-            return
         permitted = None
-        for expected, aliases in grants.items():
-            if compare_digest(digest, expected):
-                permitted = aliases
+        if authorize is not None:
+            try:
+                rows = await authorize(scope, digest)
+                targets = endpoints(rows) if rows is not None else {}
+                permitted = targets if rows is not None else None
+            except PermissionError:
+                await Response(status_code=403)(scope, receive, send_uncached)
+                return
+            except (ValueError, KeyError, TypeError, OSError):
+                await Response(status_code=503)(scope, receive, send_uncached)
+                return
+        else:
+            try:
+                targets = endpoints(inventory_reader(scope)["targets"]) if inventory_reader else static_targets
+            except PermissionError:
+                await Response(status_code=403)(scope, receive, send_uncached)
+                return
+            except (ValueError, KeyError, TypeError, OSError):
+                await Response(status_code=503)(scope, receive, send_uncached)
+                return
+            try:
+                if managed_tokens is None:
+                    grants = load_grants(grants_path, targets, all_targets=inventory_reader is not None)
+                else:
+                    now = time.time()
+                    grants = {row['sha256']: frozenset(targets) for row in read_json(managed_tokens)
+                              if row['expires_at'] is None or row['expires_at'] > now}
+            except (ValueError, KeyError, TypeError, OSError):
+                await Response(status_code=503)(scope, receive, send_uncached)
+                return
+            for expected, aliases in grants.items():
+                if compare_digest(digest, expected):
+                    permitted = aliases
         if permitted is None:
-            await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+            await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send_uncached)
             return
         context_token = allowed.set({alias: targets[alias] for alias in permitted})
         try:
-            await protocol(scope, receive, send)
+            await protocol(scope, receive, send_uncached)
         finally:
             allowed.reset(context_token)
 

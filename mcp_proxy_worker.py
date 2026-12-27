@@ -1,12 +1,14 @@
 """Managed MCP inventory over proxied HTTP or direct HTTPS."""
 
-from ipaddress import IPv4Address, IPv4Network
-from pathlib import Path
+from asyncio import to_thread
+from ipaddress import IPv4Address
+import json
 import os
+import socket
 
 import uvicorn
 
-from mcp_service import GRANTS, app_for, read_json
+from mcp_service import GRANTS, app_for
 from runtime import public_address, published_port
 from service_network import listener, proxy_ip
 
@@ -23,7 +25,7 @@ def main():
     policy = {"gateway": {"host": gateway, "port": ssh_port, "user": "jump"},
               "mcp_hosts": [gateway], "targets": []}
 
-    def authorized_inventory(scope):
+    def authorized_inventory(scope, digest):
         client = scope.get("client")
         if not client:
             raise PermissionError("Client address is required")
@@ -38,13 +40,27 @@ def main():
                 original = IPv4Address(client[0])
         except ValueError as error:
             raise PermissionError("Invalid client address") from error
-        inventory = read_json(Path("/control/inventory.json"))
-        if not any(original in IPv4Network(source) for source in inventory["sources"]):
+        request = {"source": str(original), "digest": digest}
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(4)
+            connection.connect("/control/mcp.sock")
+            connection.sendall(json.dumps(request).encode() + b"\n")
+            with connection.makefile("rb") as response:
+                reply = json.loads(response.readline(256 * 1024))
+        status = reply["status"]
+        if status == 403:
             raise PermissionError("Source address is not allowed")
-        return inventory
+        if status == 401:
+            return None
+        if status != 200:
+            raise ValueError("Gateway policy is unavailable")
+        return reply["targets"]
+
+    async def authorize(scope, digest):
+        return await to_thread(authorized_inventory, scope, digest)
 
     inventory = app_for(policy, GRANTS, bind_port, external_authority=authority,
-                        inventory_reader=authorized_inventory, managed_tokens=Path('/control/tokens.json'))
+                        authorize=authorize)
     uvicorn.run(inventory, host=bind, port=bind_port, proxy_headers=False, **tls,
                 access_log=False, log_level="warning", ws="none", limit_concurrency=32,
                 timeout_keep_alive=5)

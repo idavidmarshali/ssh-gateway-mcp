@@ -106,6 +106,7 @@ AuthorizedKeysFile {authorized}
 StrictModes yes
 UseDNS no
 LoginGraceTime 20
+UnusedConnectionTimeout 2m
 MaxSessions 0
 PermitTTY no
 PermitUserRC no
@@ -136,7 +137,7 @@ LogLevel DEBUG1
 
     @staticmethod
     def _rules_for(policy):
-        if policy is None or not policy.keys:
+        if policy is None or not (policy.keys and policy.sources and policy.endpoints):
             return (), ()
         return policy.sources, policy.endpoints
 
@@ -163,7 +164,7 @@ LogLevel DEBUG1
                 self._firewall(*self._rules_for(candidate))
                 self.policy = candidate
             except BaseException:
-                shutil.rmtree(candidate.config.parent)
+                shutil.rmtree(candidate.config.parent, ignore_errors=True)
                 try:
                     self._firewall(*self._rules_for(previous))
                 except BaseException:
@@ -217,12 +218,12 @@ LogLevel DEBUG1
             LOGGER.exception("SSH session or usage accounting failed")
         finally:
             if process is not None:
-                if process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
                 with self.lock:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
                     self.children.discard(process)
+                process.wait()
             self.slots.release()
 
     def serve_forever(self):

@@ -12,6 +12,8 @@ services:
     entrypoint: [python3, /app/managed_gateway.py]
     environment:
       GATEWAY_BIND_IP: ${GATEWAY_BIND_IP:?Set the gateway host LAN IPv4}
+      GATEWAY_PUBLIC_IP: ${GATEWAY_PUBLIC_IP:-}
+      SSH_PORT: ${SSH_PORT:-2222}
     ports:
       - host_ip: ${GATEWAY_BIND_IP:?Set the gateway host LAN IPv4}
         published: "${SSH_PORT:-2222}"

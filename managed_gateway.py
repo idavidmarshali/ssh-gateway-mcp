@@ -10,18 +10,17 @@ import socket
 import socketserver
 import struct
 import sys
-import tempfile
 import threading
 
 from admin_ssh import Gateway
 from admin_state import PolicyStore, effective_policy
-from runtime import STATE, container_interface, mcp_sources, read_config, state_directory
+from runtime import STATE, container_interface, public_address, published_port, read_config, state_directory
 
 
 CONTROL = Path("/control")
 SOCKET = CONTROL / "admin.sock"
-PUBLIC_POLICY = CONTROL / "inventory.json"
-TOKEN_POLICY = CONTROL / "tokens.json"
+MCP_SOCKET = CONTROL / "mcp.sock"
+LEGACY_SNAPSHOTS = (CONTROL / "inventory.json", CONTROL / "tokens.json")
 LEGACY_TOKENS = Path("/config/inventory-grants.json")
 MCP_ID = 20001
 ADMIN_ID = 20003
@@ -29,47 +28,19 @@ MAX_REQUEST = 1024 * 1024
 LOG = logging.getLogger("gateway-admin")
 
 
-def publish(snapshot):
-    sources, _, targets = effective_policy(snapshot)
-    approved_sources = list(map(str, mcp_sources(sources, allow_public=True)))
-    data = json.dumps({"sources": approved_sources, "targets": targets})
-    with tempfile.NamedTemporaryFile(mode="w", dir=CONTROL, delete=False) as handle:
-        path = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fchmod(handle.fileno(), 0o644)
-            os.fsync(handle.fileno())
-            path.replace(PUBLIC_POLICY)
-        finally:
-            path.unlink(missing_ok=True)
-
-
-def publish_tokens(store):
-    with tempfile.NamedTemporaryFile(mode="w", dir=CONTROL, delete=False) as handle:
-        path = Path(handle.name)
-        try:
-            json.dump(store.token_digests(), handle)
-            handle.flush()
-            os.fchown(handle.fileno(), 0, MCP_ID)
-            os.fchmod(handle.fileno(), 0o640)
-            os.fsync(handle.fileno())
-            path.replace(TOKEN_POLICY)
-        finally:
-            path.unlink(missing_ok=True)
-
-
 class Control(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     request_queue_size = 8
 
-    def __init__(self, path, store):
+    def __init__(self, path, store, gateway, *, mcp=False):
         self.store = store
-        super().__init__(str(path), Handler)
+        self.gateway = gateway
+        self.mcp = mcp
+        super().__init__(str(path), InventoryHandler if mcp else Handler)
 
     def verify_request(self, request, address):
         _, uid, _ = struct.unpack("3i", request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        return uid in {0, ADMIN_ID}
+        return uid == MCP_ID if self.mcp else uid in {0, ADMIN_ID}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -115,23 +86,45 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(reply).encode() + b"\n")
 
 
+class InventoryHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(4)
+        try:
+            raw = self.rfile.readline(512)
+            if not raw.endswith(b"\n"):
+                return
+            request = json.loads(raw)
+            targets = self.server.store.authorize_inventory(
+                IPv4Address(request["source"]), request["digest"],
+                ready=lambda: not self.server.gateway.closed,
+            )
+            reply = {"status": 200, "targets": targets} if targets is not None else {"status": 401}
+        except PermissionError:
+            reply = {"status": 403}
+        except (ValueError, KeyError, TypeError, OSError):
+            reply = {"status": 503}
+        try:
+            self.wfile.write(json.dumps(reply).encode() + b"\n")
+        except OSError:
+            pass
+
+
 def serve():
-    IPv4Address(os.environ["GATEWAY_BIND_IP"])
+    bind = IPv4Address(os.environ["GATEWAY_BIND_IP"])
+    public = public_address(os.environ.get("GATEWAY_PUBLIC_IP"))
+    own_addresses = {str(address) for address in (bind, public) if address and not address.is_unspecified}
+    ssh_port = published_port("SSH_PORT", 2222)
     state_directory(STATE)
     CONTROL.mkdir(exist_ok=True)
     CONTROL.chmod(0o755)
     with (STATE / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        SOCKET.unlink(missing_ok=True)
-        PUBLIC_POLICY.unlink(missing_ok=True)
-        TOKEN_POLICY.unlink(missing_ok=True)
+        for path in (SOCKET, MCP_SOCKET, *LEGACY_SNAPSHOTS):
+            path.unlink(missing_ok=True)
         store = PolicyStore(STATE / "admin.sqlite")
         if not store.tokens_seeded():
             grants = json.loads(LEGACY_TOKENS.read_text()) if LEGACY_TOKENS.exists() else []
             store.seed_tokens(grants)
-        store.before_token_commit = lambda: TOKEN_POLICY.unlink(missing_ok=True)
-        store.after_token_commit = lambda: publish_tokens(store)
-        publish_tokens(store)
         if not store.seeded():
             store.seed(*read_config())
         initial = store.expire()
@@ -140,27 +133,19 @@ def serve():
 
         def activate(snapshot):
             sources, keys, targets = effective_policy(snapshot)
+            if any(row["address"] in own_addresses and row["port"] == ssh_port for row in targets):
+                raise ValueError("A destination cannot be the gateway's own published SSH endpoint")
             container_interface(targets)
-            # Withdraw inventory during a rule change. The store restores the
-            # preceding snapshot if activation or publishing fails.
-            PUBLIC_POLICY.unlink(missing_ok=True)
             gateway.activate(list(map(str, sources)), keys, targets)
-        def after_commit(snapshot):
-            try:
-                publish(snapshot)
-            except Exception:
-                gateway.close()
-                raise
 
         store.activate = activate
-        store.after_commit = after_commit
         activate(initial)
-        after_commit(initial)
-        control = Control(SOCKET, store)
-        os.chown(SOCKET, 0, ADMIN_ID)
-        SOCKET.chmod(0o660)
-        listener = threading.Thread(target=control.serve_forever, daemon=True)
-        listener.start()
+        control = Control(SOCKET, store, gateway)
+        inventory = Control(MCP_SOCKET, store, gateway, mcp=True)
+        for server, path, group in ((control, SOCKET, ADMIN_ID), (inventory, MCP_SOCKET, MCP_ID)):
+            os.chown(path, 0, group)
+            path.chmod(0o660)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
         stopped = threading.Event()
 
         def janitor():
@@ -169,7 +154,6 @@ def serve():
                     store.expire()
                 except Exception:
                     LOG.exception("Access expiry failed. Closing SSH access")
-                    PUBLIC_POLICY.unlink(missing_ok=True)
                     gateway.close()
                     return
 
@@ -186,12 +170,11 @@ def serve():
             raise RuntimeError("SSH listener closed; restarting gateway")
         finally:
             stopped.set()
-            control.shutdown()
-            control.server_close()
             gateway.close()
-            SOCKET.unlink(missing_ok=True)
-            PUBLIC_POLICY.unlink(missing_ok=True)
-            TOKEN_POLICY.unlink(missing_ok=True)
+            for server, path in ((inventory, MCP_SOCKET), (control, SOCKET)):
+                server.shutdown()
+                server.server_close()
+                path.unlink(missing_ok=True)
 
 
 def reset_login():
