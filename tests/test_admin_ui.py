@@ -130,26 +130,30 @@ class AdminTest(unittest.TestCase):
                        if key.lower() == 'set-cookie' and value.startswith(SESSION + '='))
         self.state['mcp_tokens'] = [{'id': 'example-id', 'label': 'Existing client', 'created_at': self.now,
                                     'expires_at': None, 'revoked_at': None}]
-        status, _, text = self.request('GET', '/mcp', headers={'Cookie': session})
+        self.assertEqual(self.request('GET', '/mcp', headers={'Cookie': session})[0], 404)
+        status, _, text = self.request('GET', '/mcp-server', headers={'Cookie': session})
         self.assertEqual(status, 200)
         self.assertIn('Existing client', text)
         self.assertIn('Never', text)
         csrf = re.search(r'name="csrf" value="([a-f0-9]{64})"', text)[1]
-        form = {'csrf': csrf, 'revision': '1', 'page': 'mcp', 'action': 'create_mcp_token',
+        form = {'csrf': csrf, 'revision': '1', 'page': 'mcp-server', 'action': 'create_mcp_token',
                 'label': 'Automation', 'expires': ''}
         status, headers, content = self.post('/policy', session, form)
         self.assertEqual(status, 201)
         self.assertIn(('Cache-Control', 'no-store'), headers)
         self.assertIn('A' * 43, content)
+        self.assertIn('href="/mcp-server"', content)
         self.assertEqual(self.mutations[-1], {'label': 'Automation', 'epoch': 1, 'expires_at': None})
-        self.assertNotIn('A' * 43, self.request('GET', '/mcp', headers={'Cookie': session})[2])
+        self.assertNotIn('A' * 43, self.request('GET', '/mcp-server', headers={'Cookie': session})[2])
         form['expires'] = '2099-01-02T03:04'
         self.assertEqual(self.post('/policy', session, form)[0], 201)
         self.assertEqual(self.mutations[-1]['expires_at'], 4071006240)
         form['expires'] = '2000-01-01T00:00'
         self.assertEqual(self.post('/policy', session, form)[0], 409)
-        form = {'csrf': csrf, 'revision': '1', 'page': 'mcp', 'action': 'revoke_mcp_token', 'id': 'example-id'}
-        self.assertEqual(self.post('/policy', session, form)[0], 303)
+        form = {'csrf': csrf, 'revision': '1', 'page': 'mcp-server', 'action': 'revoke_mcp_token', 'id': 'example-id'}
+        status, headers, _ = self.post('/policy', session, form)
+        self.assertEqual(status, 303)
+        self.assertIn(('Location', '/mcp-server'), headers)
         self.assertEqual(self.mutations[-1], {'id': 'example-id', 'epoch': 1})
 
 

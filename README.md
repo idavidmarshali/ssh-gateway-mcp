@@ -35,7 +35,7 @@ Set bind addresses and ports in `.env` using `GATEWAY_BIND_IP` / `SSH_PORT`, `AD
 
 ## Connect an agent
 
-Create a bearer token in the web panel’s **MCP** tab. Choose an expiration date or **Never**. Copy the token when it is displayed and store it in the agent’s secret environment. You can revoke it from the same tab. Existing grants are imported from `config/inventory-grants.json` once when upgrading.
+Create a bearer token in the web panel’s **MCP** tab at `/mcp-server`. Choose an expiration date or **Never**. Copy the token when it is displayed and store it in the agent’s secret environment. You can revoke it from the same tab. Existing grants are imported from `config/inventory-grants.json` once when upgrading.
 
 Point the MCP client at `https://gateway.example.com/mcp` and send the bearer token. Use `list_destinations` or `lookup_destination` for the jump and destination details. SSH access still needs the operator's key and a source IP allowed by the gateway.
 

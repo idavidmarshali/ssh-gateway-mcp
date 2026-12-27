@@ -29,13 +29,14 @@ LOGIN = "__Host-gateway-login"
 SESSION_AGE = 8 * 60 * 60
 LOGIN_AGE = 10 * 60
 WEEK = 7 * 86400
-PAGES = {"servers": "Servers", "keys": "SSH Keys", "ips": "Allowed IPs", "mcp": "MCP"}
+MCP_PAGE = 'mcp-server'
+PAGES = {"servers": "Servers", "keys": "SSH Keys", "ips": "Allowed IPs", MCP_PAGE: "MCP"}
 STATES = {"active": "Active", "expired": "Expired", "revoked": "Revoked"}
 ICON = {
     "servers": '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01"/>',
     "keys": '<circle cx="8" cy="15" r="5"/><path d="m12 11 8-8 2 2-2 2 2 2-2 2-2-2-4 4"/>',
     "ips": '<rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/>',
-    "mcp": '<path d="M10 13a5 5 0 0 0 7.5.5l4-4a5 5 0 0 0-7-7L12 5M14 11a5 5 0 0 0-7.5-.5l-4 4a5 5 0 0 0 7 7L12 19"/>',
+    MCP_PAGE: '<path d="M10 13a5 5 0 0 0 7.5.5l4-4a5 5 0 0 0-7-7L12 5M14 11a5 5 0 0 0-7.5-.5l-4 4a5 5 0 0 0 7 7L12 19"/>',
     "shield": '<path d="M12 22c4-2 8-5.5 8-11V5l-8-3-8 3v6c0 5.5 4 9 8 11Z"/><path d="m9 12 2 2 4-4"/>',
 }
 CSS = """
@@ -280,14 +281,14 @@ def render_mcp_tokens(state, csrf):
             status = 'active'
         action = ''
         if status == 'active':
-            form = mutate_form(csrf, revision, 'revoke_mcp_token', 'mcp', button('Confirm revocation', 'danger'),
+            form = mutate_form(csrf, revision, 'revoke_mcp_token', MCP_PAGE, button('Confirm revocation', 'danger'),
                                id=token['id'])
             action = '<details><summary>Revoke</summary>' + form + '</details>'
         pill = 'pill' if status == 'active' else 'pill off'
         rows.append((escape(token['label']), compact_time(token['created_at']), compact_time(expires_at),
                      f'<span class="{pill}">{STATES[status]}</span>', action))
     return ('<h2>Authorization tokens</h2>'
-            + editor('Create token', mutate_form(csrf, revision, 'create_mcp_token', 'mcp', create))
+            + editor('Create token', mutate_form(csrf, revision, 'create_mcp_token', MCP_PAGE, create))
             + table(('Name', 'Created', 'Expires', 'Status', ''), rows))
 
 
@@ -296,8 +297,8 @@ def created_mcp_token(token, csrf):
                '<p class="muted">Copy this token now. It is shown only once.</p></div>'
                '<div class="card foot"><label>Bearer token'
                f'<textarea readonly rows="2" spellcheck="false">{escape(token)}</textarea></label>'
-               '<p><a href="/mcp">Back to MCP</a></p></div>')
-    return page('MCP token created', content, active='mcp', csrf=csrf)
+               f'<p><a href="/{MCP_PAGE}">Back to MCP</a></p></div>')
+    return page('MCP token created', content, active=MCP_PAGE, csrf=csrf)
 
 
 def dashboard(state, tab, csrf, active, address):
@@ -534,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
     def policy_update(self, form, address, epoch):
         action = form['action']
         if action in ('create_mcp_token', 'revoke_mcp_token'):
-            if form['page'] != 'mcp':
+            if form['page'] != MCP_PAGE:
                 raise ValueError('Invalid policy page')
             if action == 'create_mcp_token':
                 try:
@@ -545,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(201, created_mcp_token(result['token'], form['csrf']))
             else:
                 self.call('token_revoke', {'epoch': epoch, 'id': form['id']})
-                self.reply(303, location='/mcp')
+                self.reply(303, location=f'/{MCP_PAGE}')
             return
         fields = {
             'add_source': ('ips', ('cidr',)),
