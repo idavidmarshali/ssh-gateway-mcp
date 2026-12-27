@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from hashlib import sha256
 import ipaddress
 from pathlib import Path
 import tempfile
@@ -128,6 +129,93 @@ class PolicyStateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "all IPv4"):
             self.store.mutate(policy["revision"], "add_source", {"cidr": "128.0.0.0/1"})
         self.assertEqual(self.store.snapshot(), policy)
+
+
+class TokenStateTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "policy.db"
+        self.now = 1_000_000
+        self.store = PolicyStore(self.path, clock=lambda: self.now)
+        self.epoch = self.store.status()["epoch"]
+
+    def test_hash_only_one_time_reveal_and_optional_expiry(self):
+        self.store.seed_tokens([])
+        indefinite = self.store.create_token("My agent", None, expected_epoch=self.epoch)
+        expires = self.store.create_token("Temporary", self.now + 1, expected_epoch=self.epoch)
+        token = indefinite["token"]
+        self.assertRegex(token, r"^[a-zA-Z0-9_-]{43}$")
+        self.assertNotIn(token.encode(), self.path.read_bytes())
+        self.assertIn({"sha256": sha256(token.encode()).hexdigest(), "expires_at": None},
+                      self.store.token_digests())
+        self.now += 1
+        rows = {row["id"]: row for row in self.store.tokens()}
+        self.assertEqual(rows[expires["id"]]["state"], "expired")
+        self.assertEqual(rows[indefinite["id"]]["state"], "active")
+        for row in rows.values():
+            self.assertNotIn("sha256", row)
+            self.assertNotIn("token", row)
+        with self.assertRaisesRegex(ValueError, "future"):
+            self.store.create_token("Invalid", self.now, expected_epoch=self.epoch)
+
+    def test_legacy_migration_and_revoke_cannot_resurrect(self):
+        grant = {"agent": "existing-agent", "sha256": "a" * 64, "aliases": ["prod"]}
+        self.assertFalse(self.store.tokens_seeded())
+        self.store.seed_tokens([grant])
+        self.assertTrue(self.store.tokens_seeded())
+        token, = self.store.tokens()
+        self.assertEqual(self.store.revoke_token(token["id"], expected_epoch=self.epoch)["state"], "revoked")
+        reopened = PolicyStore(self.path)
+        reopened.seed_tokens([grant])
+        self.assertEqual(len(reopened.tokens()), 1)
+        self.assertEqual(reopened.token_digests(), [])
+
+    def test_invalid_migration_has_no_partial_result(self):
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.store.seed_tokens([{"agent": name, "sha256": "a" * 64} for name in ("one", "two")])
+        self.assertFalse(self.store.tokens_seeded())
+        self.assertEqual(self.store.tokens(), [])
+
+    def test_publication_is_withdrawn_before_commit_and_compensates_on_failure(self):
+        self.store.seed_tokens([])
+        read_store = PolicyStore(self.path)
+        events = []
+
+        def withdraw():
+            events.append(("withdraw", len(read_store.token_digests())))
+
+        def publish():
+            events.append(("publish", len(read_store.token_digests())))
+
+        self.store.before_token_commit = withdraw
+        self.store.after_token_commit = publish
+        token = self.store.create_token("first", None, expected_epoch=self.epoch)
+        self.assertEqual(events, [("withdraw", 0), ("publish", 1)])
+        self.store.revoke_token(token["id"], expected_epoch=self.epoch)
+        self.assertEqual(events[-2:], [("withdraw", 1), ("publish", 0)])
+
+        def fail_withdraw():
+            withdraw()
+            raise RuntimeError("could not withdraw")
+
+        self.store.before_token_commit = fail_withdraw
+        with self.assertRaisesRegex(RuntimeError, "could not withdraw"):
+            self.store.create_token("rolled back", None, expected_epoch=self.epoch)
+        self.assertEqual(events[-2:], [("withdraw", 0), ("publish", 0)])
+        self.assertEqual(len(self.store.tokens()), 1)
+
+    def test_locked_or_stale_session_cannot_change_tokens(self):
+        self.store.seed_tokens([])
+        token = self.store.create_token("keep", None, expected_epoch=self.epoch)
+        for _ in range(4):
+            self.store.login_attempt(False)
+        with self.assertRaisesRegex(ValueError, "session"):
+            self.store.revoke_token(token["id"], expected_epoch=self.epoch)
+        self.store.reset_login_lock()
+        with self.assertRaisesRegex(ValueError, "session"):
+            self.store.create_token("old session", None, expected_epoch=self.epoch)
+        self.assertEqual(len(self.store.token_digests()), 1)
 
 
 if __name__ == "__main__":

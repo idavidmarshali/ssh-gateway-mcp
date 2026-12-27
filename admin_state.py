@@ -9,6 +9,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+from secrets import token_urlsafe
 import sqlite3
 import threading
 import time
@@ -23,6 +24,10 @@ LIST_LIMITS = {"sources": 100, "keys": 100, "targets": 250}
 TARGET_FIELDS = {"alias", "address", "port", "user"}
 ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 USER = re.compile(r"[a-z_][a-z0-9_-]{0,30}\$?")
+LEGACY_AGENT = re.compile(r"[A-Za-z0-9_.-]{1,63}")
+TOKEN_DIGEST = re.compile(r"[a-f0-9]{64}")
+TOKEN_ID = re.compile(r"[a-f0-9]{32}")
+MAX_TOKEN_EXPIRY = 253402300799  # 9999-12-31T23:59:59Z
 EMPTY_POLICY = {"revision": 0, "sources": [], "keys": [], "targets": []}
 
 
@@ -151,6 +156,8 @@ class PolicyStore:
         self.path = Path(path)
         self.activate = activate
         self.after_commit = after_commit
+        self.before_token_commit = None
+        self.after_token_commit = None
         self.clock = clock
         self._lock = threading.RLock()
         with self._connection(write=True) as db:
@@ -160,6 +167,12 @@ class PolicyStore:
                 "failures INTEGER NOT NULL, locked INTEGER NOT NULL, epoch INTEGER NOT NULL)"
             )
             db.execute("INSERT OR IGNORE INTO login_guard VALUES (1, 0, 0, 1)")
+            db.execute("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY NOT NULL)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS mcp_tokens (id TEXT PRIMARY KEY NOT NULL, "
+                "name TEXT NOT NULL, sha256 TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL, "
+                "expires_at INTEGER, revoked_at INTEGER)"
+            )
 
     @contextmanager
     def _connection(self, write=False):
@@ -198,9 +211,7 @@ class PolicyStore:
             try:
                 with self._connection(write=True) as db:
                     if expected_epoch is not None:
-                        guard = self._guard(db)
-                        if type(expected_epoch) is not int or guard["locked"] or guard["epoch"] != expected_epoch:
-                            raise ValueError("Your admin session is no longer active")
+                        self._require_epoch(db, expected_epoch)
                     previous = self._read(db)
                     if previous is None and not allow_seed:
                         raise ValueError("Policy has not been seeded")
@@ -225,6 +236,127 @@ class PolicyStore:
             if self.after_commit is not None:
                 self.after_commit(deepcopy(proposed))
             return proposed
+
+    def _require_epoch(self, db, expected_epoch):
+        guard = self._guard(db)
+        if type(expected_epoch) is not int or guard["locked"] or guard["epoch"] != expected_epoch:
+            raise ValueError("Your admin session is no longer active")
+
+    @staticmethod
+    def _token_metadata(row, now):
+        identifier, name, created, expiry, revoked = row
+        state = "active"
+        if revoked is not None:
+            state = "revoked"
+        elif expiry is not None and expiry <= now:
+            state = "expired"
+        return {"id": identifier, "name": name, "created_at": created,
+                "expires_at": expiry, "revoked_at": revoked, "state": state}
+
+    def tokens_seeded(self):
+        with self._connection() as db:
+            return self._tokens_seeded(db)
+
+    @staticmethod
+    def _tokens_seeded(db):
+        return db.execute("SELECT 1 FROM migrations WHERE name = 'mcp_grants'").fetchone() is not None
+
+    def seed_tokens(self, grants):
+        """Import existing credential hashes once, including an empty migration."""
+        with self._connection(write=True) as db:
+            if self._tokens_seeded(db):
+                return
+            if not isinstance(grants, list):
+                raise ValueError("MCP grants must be an array")
+            now = int(self.clock())
+            names, digests = set(), set()
+            for row in grants:
+                if not isinstance(row, dict) or row.keys() not in ({"agent", "sha256"}, {"agent", "sha256", "aliases"}):
+                    raise ValueError("Invalid MCP grant fields")
+                name, digest = row["agent"], row["sha256"]
+                if (not isinstance(name, str) or not LEGACY_AGENT.fullmatch(name) or name in names
+                        or not isinstance(digest, str) or not TOKEN_DIGEST.fullmatch(digest) or digest in digests):
+                    raise ValueError("Invalid or duplicate MCP credential")
+                scope = row.get("aliases")
+                if scope is not None and (not isinstance(scope, list)
+                        or any(not isinstance(alias, str) or not ALIAS.fullmatch(alias) for alias in scope)
+                        or len(set(scope)) != len(scope)):
+                    raise ValueError("Invalid MCP scope")
+                db.execute("INSERT INTO mcp_tokens (id,name,sha256,created_at) VALUES (?,?,?,?)",
+                           (uuid.uuid4().hex, name, digest, now))
+                names.add(name)
+                digests.add(digest)
+            db.execute("INSERT INTO migrations VALUES ('mcp_grants')")
+
+    def tokens(self):
+        now = int(self.clock())
+        with self._connection() as db:
+            rows = db.execute("SELECT id,name,created_at,expires_at,revoked_at FROM mcp_tokens "
+                              "ORDER BY created_at DESC, id").fetchall()
+            return [self._token_metadata(row, now) for row in rows]
+
+    def token_digests(self):
+        with self._connection() as db:
+            if not self._tokens_seeded(db):
+                raise ValueError("MCP credential migration has not finished")
+            rows = db.execute("SELECT sha256,expires_at FROM mcp_tokens WHERE revoked_at IS NULL").fetchall()
+            return [{"sha256": digest, "expires_at": expiry} for digest, expiry in rows]
+
+    def _token_update(self, edit, expected_epoch):
+        publication_withdrawn = False
+        with self._lock:
+            try:
+                with self._connection(write=True) as db:
+                    self._require_epoch(db, expected_epoch)
+                    if not self._tokens_seeded(db):
+                        raise ValueError("MCP credential migration has not finished")
+                    result = edit(db)
+                    if self.before_token_commit is not None:
+                        publication_withdrawn = True
+                        self.before_token_commit()
+            except BaseException:
+                if publication_withdrawn and self.after_token_commit is not None:
+                    self.after_token_commit()
+                raise
+            if self.after_token_commit is not None:
+                self.after_token_commit()
+            return result
+
+    def create_token(self, name, expires_at, *, expected_epoch):
+        if (not isinstance(name, str) or not name.strip() or len(name.strip()) > 80
+                or not name.isprintable()):
+            raise ValueError("Enter a printable token name of at most 80 characters")
+        now = int(self.clock())
+        if expires_at is not None and (type(expires_at) is not int or not now < expires_at <= MAX_TOKEN_EXPIRY):
+            raise ValueError("Token expiration must be in the future")
+        value = token_urlsafe(32)
+        digest = sha256(value.encode("ascii")).hexdigest()
+        identifier = uuid.uuid4().hex
+        name = name.strip()
+
+        def insert(db):
+            db.execute("INSERT INTO mcp_tokens (id,name,sha256,created_at,expires_at) VALUES (?,?,?,?,?)",
+                       (identifier, name, digest, now, expires_at))
+            return {**self._token_metadata((identifier, name, now, expires_at, None), now), "token": value}
+
+        return self._token_update(insert, expected_epoch)
+
+    def revoke_token(self, identifier, *, expected_epoch):
+        if not isinstance(identifier, str) or not TOKEN_ID.fullmatch(identifier):
+            raise ValueError("Invalid MCP token identifier")
+        now = int(self.clock())
+
+        def revoke(db):
+            row = db.execute("SELECT id,name,created_at,expires_at,revoked_at FROM mcp_tokens WHERE id=?",
+                             (identifier,)).fetchone()
+            if row is None:
+                raise ValueError("MCP token not found")
+            if row[-1] is None:
+                db.execute("UPDATE mcp_tokens SET revoked_at=? WHERE id=?", (now, identifier))
+                row = (*row[:-1], now)
+            return self._token_metadata(row, now)
+
+        return self._token_update(revoke, expected_epoch)
 
     def seed(self, sources, keys, targets):
         """Import existing configuration once without resetting last-use or login state."""

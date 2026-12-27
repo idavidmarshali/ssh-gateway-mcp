@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from starlette.testclient import TestClient
@@ -10,6 +11,30 @@ from mcp_service import app_for
 
 
 class ManagedInventoryTest(unittest.TestCase):
+    def test_managed_tokens_expire_and_do_not_fall_back_to_legacy_grants(self):
+        token = 'B' * 43
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        policy = {'gateway': {'host': '192.168.1.1', 'port': 22, 'user': 'jump'},
+                  'mcp_hosts': ['192.168.1.1'], 'targets': []}
+        with tempfile.TemporaryDirectory() as work:
+            tokens = Path(work) / 'tokens.json'
+            legacy = Path(work) / 'legacy.json'
+            legacy.write_text(json.dumps([{'agent': 'legacy', 'sha256': digest, 'aliases': ['app']}]))
+            app = app_for(policy, legacy, 19100, external_authority='mcp.example.test:19100',
+                          managed_tokens=tokens)
+            headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json, text/event-stream'}
+            with TestClient(app, base_url='https://mcp.example.test:19100') as client:
+                for expiry, expected in ((None, 200), (int(time.time()) - 1, 401)):
+                    tokens.write_text(json.dumps([{'sha256': digest, 'expires_at': expiry}]))
+                    response = client.post('/mcp', headers=headers, json={
+                        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {},
+                    })
+                    self.assertEqual(response.status_code, expected)
+                tokens.write_text('[]')
+                self.assertEqual(client.post('/mcp', headers=headers, json={
+                    'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {},
+                }).status_code, 401)
+
     def test_existing_bearer_gets_dynamic_inventory(self):
         token = 'A' * 43
         allowed = True

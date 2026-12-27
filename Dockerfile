@@ -11,4 +11,4 @@ RUN apk add --no-cache --repositories-file /dev/null \
 
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-COPY runtime.py managed_gateway.py admin_ssh.py admin_state.py admin_ui.py mcp_service.py mcp_proxy_worker.py /app/
+COPY runtime.py managed_gateway.py admin_ssh.py admin_state.py admin_ui.py mcp_service.py mcp_proxy_worker.py service_network.py /app/

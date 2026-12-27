@@ -6,7 +6,7 @@ One SSH jump point for servers across networks, with a web panel for managing ac
 
 ## Run it
 
-Use a Linux Docker host with Compose and an OpenResty HTTPS virtual host on the same machine.
+Use a Linux Docker host with Compose. The web panel and MCP can sit behind a reverse proxy or serve HTTPS directly.
 
 ```sh
 cp .env.example .env
@@ -25,15 +25,17 @@ docker run --rm -it --network none -v "$PWD/admin:/out" \
   -ec 'python3 /app/admin_ui.py make-credentials operator > /out/credentials.json'
 sudo chgrp 20003 admin/credentials.json
 sudo chmod 0640 admin/credentials.json
-sudo sh scripts/mcp-tls.sh
 docker compose up -d --no-build --pull never
 ```
 
-Include [the proxy locations](proxy/gateway.locations.conf) in your OpenResty HTTPS virtual host. Place the files from `proxy/client/` at the paths used in that file and reload OpenResty after validating its configuration. If a CDN proxies requests, configure OpenResty to trust the client-IP header only from the CDN's known peers. The admin panel uses loopback HTTP. The MCP upstream uses loopback mutual TLS.
+Set bind addresses and ports in `.env` using `GATEWAY_BIND_IP` / `SSH_PORT`, `ADMIN_BIND_IP` / `ADMIN_PORT`, and `MCP_BIND_IP` / `MCP_PORT`. Set `ADMIN_HOST` and `MCP_HOST` to the names clients use.
+
+- **Reverse proxy** (`BEHIND_REVERSE_PROXY=true`). Terminate HTTPS at the proxy and forward to the admin and MCP HTTP listeners. Both default to loopback. Use [the example proxy locations](proxy/gateway.locations.conf), adjusting upstream addresses to match `.env`. The proxy must overwrite the forwarded client IP and scheme. Set `TRUSTED_PROXY_IP` to the proxy's exact address as seen by the services. TLS certificate settings are ignored in this mode.
+- **Direct HTTPS** (`BEHIND_REVERSE_PROXY=false`). Put the certificates and keys in `tls/` and set `ADMIN_TLS_CERT`, `ADMIN_TLS_KEY`, `MCP_TLS_CERT`, and `MCP_TLS_KEY` to their paths inside `/tls`. Make the respective key readable by the admin worker (GID `20003`) or MCP worker (GID `20001`). Connect to each configured port by hostname. Client IPs come from the connection itself.
 
 ## Connect an agent
 
-Create a random URL-safe bearer token with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Store the token in the agent's secret environment, and add its lowercase SHA-256 digest to `config/inventory-grants.json` as `[{"agent":"agent-name","sha256":"DIGEST"}]`. The digest is computed from the token text with zero trailing newlines. Give the MCP process read access to that file through group `20001` and mode `0640`.
+Create a bearer token in the web panel’s **MCP** tab. Choose an expiration date or **Never**. Copy the token when it is displayed and store it in the agent’s secret environment. You can revoke it from the same tab. Existing grants are imported from `config/inventory-grants.json` once when upgrading.
 
 Point the MCP client at `https://gateway.example.com/mcp` and send the bearer token. Use `list_destinations` or `lookup_destination` for the jump and destination details. SSH access still needs the operator's key and a source IP allowed by the gateway.
 

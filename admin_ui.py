@@ -1,5 +1,6 @@
 """Loopback HTTP administration behind an HTTPS reverse proxy."""
 import argparse
+from datetime import datetime, timezone
 from getpass import getpass
 import hashlib
 import hmac
@@ -12,6 +13,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import ssl
+from service_network import listener, proxy_ip
 import socket
 import sys
 import threading
@@ -19,7 +22,6 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 USERNAME = re.compile(r"[A-Za-z0-9_.-]{1,63}")
-HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 MAX_FORM = 32 * 1024
 MAX_RPC = 1024 * 1024
 SESSION = "__Host-gateway-admin"
@@ -250,6 +252,54 @@ def render_access(state, tab, csrf, active, address):
         rows, 'Unused entries expire after 7 days. Add an expired or revoked entry again to restore access.')
 
 
+def token_expiration(value):
+    if not value:
+        return None
+    expiration = datetime.strptime(value, '%Y-%m-%dT%H:%M').replace(tzinfo=timezone.utc)
+    if expiration.strftime('%Y-%m-%dT%H:%M') != value or expiration.timestamp() <= time.time():
+        raise ValueError('Enter an expiry in the future')
+    return int(expiration.timestamp())
+
+
+def render_mcp_tokens(state, csrf):
+    revision = state['revision']
+    label = field('label', 'Name', extra='required maxlength="63" autocomplete="off"')
+    expiration = field('expires', 'Expires (UTC, optional)', extra='type="datetime-local"')
+    create = ('<div class="fields">' + label + expiration + '</div>'
+              '<p class="muted">Leave the expiry blank for a token that lasts until revoked.</p>'
+              + button('Create token'))
+    rows = []
+    now = time.time()
+    for token in state.get('mcp_tokens', []):
+        expires_at = token['expires_at']
+        if token['revoked_at'] is not None:
+            status = 'revoked'
+        elif expires_at is not None and expires_at <= now:
+            status = 'expired'
+        else:
+            status = 'active'
+        action = ''
+        if status == 'active':
+            form = mutate_form(csrf, revision, 'revoke_mcp_token', 'mcp', button('Confirm revocation', 'danger'),
+                               id=token['id'])
+            action = '<details><summary>Revoke</summary>' + form + '</details>'
+        pill = 'pill' if status == 'active' else 'pill off'
+        rows.append((escape(token['label']), compact_time(token['created_at']), compact_time(expires_at),
+                     f'<span class="{pill}">{STATES[status]}</span>', action))
+    return ('<h2>Authorization tokens</h2>'
+            + editor('Create token', mutate_form(csrf, revision, 'create_mcp_token', 'mcp', create))
+            + table(('Name', 'Created', 'Expires', 'Status', ''), rows))
+
+
+def created_mcp_token(token, csrf):
+    content = ('<div class="title"><h1>MCP token created</h1>'
+               '<p class="muted">Copy this token now. It is shown only once.</p></div>'
+               '<div class="card foot"><label>Bearer token'
+               f'<textarea readonly rows="2" spellcheck="false">{escape(token)}</textarea></label>'
+               '<p><a href="/mcp">Back to MCP</a></p></div>')
+    return page('MCP token created', content, active='mcp', csrf=csrf)
+
+
 def dashboard(state, tab, csrf, active, address):
     revision = state['revision']
     title = PAGES[tab]
@@ -271,8 +321,9 @@ def dashboard(state, tab, csrf, active, address):
             lead = 'Manage the exact addresses and ports the gateway can forward to.'
             body = editor('Add server', target_form(csrf, revision)) + table((*columns, ''), rows)
         else:
-            lead = 'Review the inventory visible to an authenticated MCP client.'
-            body = table(columns, rows, 'A valid MCP bearer token can read every configured destination. SSH uses its own credentials.')
+            lead = 'Manage bearer tokens and review the inventory available to MCP clients.'
+            body = (render_mcp_tokens(state, csrf) + '<h2>Destination inventory</h2>'
+                    + table(columns, rows, 'A valid MCP bearer token can read every configured destination. SSH uses its own credentials.'))
     heading = f'<div class="title"><h1>{title}</h1><p class="muted">{lead}</p></div>'
     return page(title, heading + body, active=tab, csrf=csrf)
 
@@ -281,12 +332,14 @@ class AdminServer(ThreadingHTTPServer):
     request_queue_size = 12
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):
+        if not isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError)):
             super().handle_error(request, client_address)
 
     def get_request(self):
         request, address = super().get_request()
         request.settimeout(8)
+        if getattr(self, 'tls', None):
+            request = self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
         return request, address
 
     def process_request(self, request, client_address):
@@ -347,8 +400,11 @@ class Handler(BaseHTTPRequestHandler):
         return parsed[name].value if name in parsed else ''
 
     def trusted_client(self):
-        if (self.client_address[0] != '127.0.0.1'
-                or self.headers.get_all('Host') != [self.server.authority]
+        if self.headers.get_all('Host') != [self.server.authority]:
+            raise PermissionError
+        if not getattr(self.server, 'behind_proxy', True):
+            return self.client_address[0]
+        if (self.client_address[0] != getattr(self.server, 'proxy_peer', '127.0.0.1')
                 or self.headers.get_all('X-Forwarded-Proto') != ['https']):
             raise PermissionError
         try:
@@ -476,6 +532,21 @@ class Handler(BaseHTTPRequestHandler):
             self.sign_in_page(401, 'Username or password is incorrect.')
 
     def policy_update(self, form, address, epoch):
+        action = form['action']
+        if action in ('create_mcp_token', 'revoke_mcp_token'):
+            if form['page'] != 'mcp':
+                raise ValueError('Invalid policy page')
+            if action == 'create_mcp_token':
+                try:
+                    expires_at = token_expiration(form['expires'])
+                except ValueError as exc:
+                    raise PolicyError('Enter an expiry in the future or leave it blank.') from exc
+                result = self.call('token_create', {'epoch': epoch, 'label': form['label'], 'expires_at': expires_at})
+                self.reply(201, created_mcp_token(result['token'], form['csrf']))
+            else:
+                self.call('token_revoke', {'epoch': epoch, 'id': form['id']})
+                self.reply(303, location='/mcp')
+            return
         fields = {
             'add_source': ('ips', ('cidr',)),
             'add_my_ip': ('ips', ()),
@@ -485,7 +556,6 @@ class Handler(BaseHTTPRequestHandler):
             'save_target': ('servers', ('alias', 'address', 'port', 'user')),
             'remove_target': ('servers', ('alias',)),
         }
-        action = form['action']
         tab, names = fields[action]
         if form['page'] != tab:
             raise ValueError('Invalid policy page')
@@ -525,20 +595,28 @@ def main():
     if args.command == 'make-credentials':
         make_credentials(args.username, parser)
         return
-    host = os.environ.get('ADMIN_HOST', '')
-    port = int(os.environ.get('ADMIN_PORT', '18444'))
-    if not HOST.fullmatch(host) or not 1024 <= port <= 65535:
-        parser.error('Set ADMIN_HOST to the public admin hostname and use a valid loopback port')
+    try:
+        bind, port, authority, proxied, tls = listener('ADMIN', 18444)
+        peer = proxy_ip() if proxied else None
+    except ValueError as error:
+        parser.error(str(error))
     credential_path = Path(os.environ.get('ADMIN_CREDENTIALS', '/config/admin-password.json'))
     control = os.environ.get('ADMIN_CONTROL_SOCKET', '/control/admin.sock')
-    with AdminServer(('127.0.0.1', port), Handler) as server:
-        server.authority = host
+    with AdminServer((bind, port), Handler) as server:
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(tls['ssl_certfile'], tls['ssl_keyfile'])
+            server.tls = context
+        server.authority = authority
+        server.behind_proxy = proxied
+        server.proxy_peer = peer
         server.control = control
         server.credentials = credentials(credential_path)
         server.secret = secrets.token_bytes(32)
         server.slots = threading.BoundedSemaphore(4)
         server.auth_serial = threading.Lock()
-        print(f'Gateway admin listening on http://127.0.0.1:{port}.', flush=True)
+        print(f'Gateway admin listening on {"http" if proxied else "https"}://{bind}:{port}.', flush=True)
         server.serve_forever()
 
 

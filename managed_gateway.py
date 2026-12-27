@@ -1,5 +1,6 @@
 """Run the SSH listener, administration socket and access expiry job."""
 import fcntl
+from ipaddress import IPv4Address
 import json
 import logging
 import os
@@ -14,12 +15,15 @@ import threading
 
 from admin_ssh import Gateway
 from admin_state import PolicyStore, effective_policy
-from runtime import STATE, container_interface, mcp_sources, private_address, read_config, state_directory
+from runtime import STATE, container_interface, mcp_sources, read_config, state_directory
 
 
 CONTROL = Path("/control")
 SOCKET = CONTROL / "admin.sock"
 PUBLIC_POLICY = CONTROL / "inventory.json"
+TOKEN_POLICY = CONTROL / "tokens.json"
+LEGACY_TOKENS = Path("/config/inventory-grants.json")
+MCP_ID = 20001
 ADMIN_ID = 20003
 MAX_REQUEST = 1024 * 1024
 LOG = logging.getLogger("gateway-admin")
@@ -37,6 +41,20 @@ def publish(snapshot):
             os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
             path.replace(PUBLIC_POLICY)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def publish_tokens(store):
+    with tempfile.NamedTemporaryFile(mode="w", dir=CONTROL, delete=False) as handle:
+        path = Path(handle.name)
+        try:
+            json.dump(store.token_digests(), handle)
+            handle.flush()
+            os.fchown(handle.fileno(), 0, MCP_ID)
+            os.fchmod(handle.fileno(), 0o640)
+            os.fsync(handle.fileno())
+            path.replace(TOKEN_POLICY)
         finally:
             path.unlink(missing_ok=True)
 
@@ -67,17 +85,23 @@ class Handler(socketserver.StreamRequestHandler):
             action = request["action"]
             payload = request["payload"]
             if action == "snapshot":
-                result = {**store.snapshot(), **store.status()}
+                result = {**store.snapshot(), **store.status(),
+                          "mcp_tokens": [{**row, 'label': row['name']} for row in store.tokens()]}
             elif action == "login" and type(payload.get("correct")) is bool:
                 result = store.login_attempt(payload["correct"])
-            elif action == "mutate":
+            elif action in {"mutate", "token_create", "token_revoke"}:
                 # The UI supplies the epoch of the authenticated session. Mutations
                 # from a session invalidated by a global lock are rejected.
                 expected = payload["epoch"]
                 if type(expected) is not int:
                     raise ValueError("Your admin session is no longer active")
-                result = store.mutate(payload["revision"], payload["action"], payload["data"],
-                                      expected_epoch=expected)
+                if action == 'token_create':
+                    result = store.create_token(payload['label'], payload['expires_at'], expected_epoch=expected)
+                elif action == 'token_revoke':
+                    result = store.revoke_token(payload['id'], expected_epoch=expected)
+                else:
+                    result = store.mutate(payload["revision"], payload["action"], payload["data"],
+                                          expected_epoch=expected)
             elif action == "reset-login" and uid == 0:
                 result = store.reset_login_lock()
             else:
@@ -92,7 +116,7 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 def serve():
-    private_address(os.environ["GATEWAY_BIND_IP"])
+    IPv4Address(os.environ["GATEWAY_BIND_IP"])
     state_directory(STATE)
     CONTROL.mkdir(exist_ok=True)
     CONTROL.chmod(0o755)
@@ -100,7 +124,14 @@ def serve():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         SOCKET.unlink(missing_ok=True)
         PUBLIC_POLICY.unlink(missing_ok=True)
+        TOKEN_POLICY.unlink(missing_ok=True)
         store = PolicyStore(STATE / "admin.sqlite")
+        if not store.tokens_seeded():
+            grants = json.loads(LEGACY_TOKENS.read_text()) if LEGACY_TOKENS.exists() else []
+            store.seed_tokens(grants)
+        store.before_token_commit = lambda: TOKEN_POLICY.unlink(missing_ok=True)
+        store.after_token_commit = lambda: publish_tokens(store)
+        publish_tokens(store)
         if not store.seeded():
             store.seed(*read_config())
         initial = store.expire()
@@ -160,6 +191,7 @@ def serve():
             gateway.close()
             SOCKET.unlink(missing_ok=True)
             PUBLIC_POLICY.unlink(missing_ok=True)
+            TOKEN_POLICY.unlink(missing_ok=True)
 
 
 def reset_login():

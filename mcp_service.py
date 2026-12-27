@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import TypedDict
 
 from mcp.server.fastmcp import FastMCP
@@ -87,7 +88,8 @@ def load_grants(path, targets, *, all_targets=False):
     return grants
 
 
-def app_for(policy, grants_path, published_port, *, proxy_authority=None, inventory_reader=None):
+def app_for(policy, grants_path, published_port, *, proxy_authority=None, inventory_reader=None,
+            external_authority=None, managed_tokens=None):
     gateway = policy["gateway"]
     host = str(IPv4Address(gateway["host"]))
     configured_hosts = policy["mcp_hosts"]
@@ -96,7 +98,11 @@ def app_for(policy, grants_path, published_port, *, proxy_authority=None, invent
     approved_hosts = [str(IPv4Address(address)) for address in configured_hosts]
     if host not in approved_hosts or len(set(approved_hosts)) != len(approved_hosts):
         raise ValueError("Invalid MCP hosts")
-    if proxy_authority is not None:
+    if external_authority is not None:
+        authorities = [external_authority]
+        if ':' not in external_authority:
+            authorities.append(f'{external_authority}:443')
+    elif proxy_authority is not None:
         authorities = [proxy_authority, f"{proxy_authority}:443"]
     else:
         authorities = [f"{address}:{published_port}" for address in approved_hosts]
@@ -161,7 +167,12 @@ def app_for(policy, grants_path, published_port, *, proxy_authority=None, invent
             return
         digest = sha256(match[1]).hexdigest()
         try:
-            grants = load_grants(grants_path, targets, all_targets=inventory_reader is not None)
+            if managed_tokens is None:
+                grants = load_grants(grants_path, targets, all_targets=inventory_reader is not None)
+            else:
+                now = time.time()
+                grants = {row['sha256']: frozenset(targets) for row in read_json(managed_tokens)
+                          if row['expires_at'] is None or row['expires_at'] > now}
         except (ValueError, KeyError, TypeError, OSError):
             await Response(status_code=503)(scope, receive, send)
             return

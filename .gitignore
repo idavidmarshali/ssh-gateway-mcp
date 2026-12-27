@@ -10,6 +10,7 @@ __pycache__/
 *.sqlite*
 admin/
 mcp/
+tls/
 proxy/client/
 config/*
 !config/config.example.yaml

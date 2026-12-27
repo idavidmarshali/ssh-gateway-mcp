@@ -51,6 +51,14 @@ with socket.socket(socket.AF_UNIX) as s:
             assert [x['alias'] for x in exported['targets']]==['initial','new']
             rules = docker('exec',name,'nft','list','table','inet','ssh_gateway')
             assert '8.8.8.8 tcp dport 2200' in rules and 'policy drop' in rules
+            created = rpc('token_create', **with_epoch, label='agent', expires_at=None)['result']
+            assert created['expires_at'] is None
+            token_file = docker('exec', name, 'cat', '/control/tokens.json')
+            assert created['token'] not in token_file and len(json.loads(token_file)) == 1
+            listing = rpc('snapshot')['result']['mcp_tokens']
+            assert listing[0]['label'] == 'agent' and 'token' not in listing[0]
+            assert rpc('token_revoke', **with_epoch, id=created['id'])['ok']
+            assert json.loads(docker('exec', name, 'cat', '/control/tokens.json')) == []
             for _ in range(4):
                 status=rpc('login',correct=False)['result']
             assert status['locked']
